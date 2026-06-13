@@ -1,101 +1,202 @@
-import Image from "next/image";
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import AgentStatusBar from "@/components/AgentStatusBar";
+import AgentTimeline from "@/components/AgentTimeline";
+import FinalReport from "@/components/FinalReport";
+import MissionInput from "@/components/MissionInput";
+import { parseSSEChunk } from "@/lib/sse";
+import type { AgentEvent, AgentPhase, FinalReportData } from "@/lib/types";
+
+function derivePhase(
+  events: AgentEvent[],
+  isRunning: boolean
+): AgentPhase {
+  if (!isRunning && events.length === 0) return "idle";
+  const last = events[events.length - 1];
+  if (last?.type === "final_report") return "done";
+  if (!isRunning) return "done";
+  if (events.some((e) => e.type === "plan") && !events.some((e) => e.type === "step_start"))
+    return "planning";
+  const lastReflection = [...events].reverse().find((e) => e.type === "reflection");
+  const lastStepStart = [...events].reverse().find((e) => e.type === "step_start");
+  const lastStepResult = [...events].reverse().find((e) => e.type === "step_result");
+  if (lastStepStart && !lastStepResult) return "executing";
+  if (lastStepResult && lastReflection && lastReflection.step_id === lastStepResult.step_id)
+    return "reflecting";
+  if (events.some((e) => e.type === "step_result")) return "executing";
+  return "planning";
+}
 
 export default function Home() {
-  return (
-    <div className="grid grid-rows-[20px_1fr_20px] items-center justify-items-center min-h-screen p-8 pb-20 gap-16 sm:p-20 font-[family-name:var(--font-geist-sans)]">
-      <main className="flex flex-col gap-8 row-start-2 items-center sm:items-start">
-        <Image
-          className="dark:invert"
-          src="https://nextjs.org/icons/next.svg"
-          alt="Next.js logo"
-          width={180}
-          height={38}
-          priority
-        />
-        <ol className="list-inside list-decimal text-sm text-center sm:text-left font-[family-name:var(--font-geist-mono)]">
-          <li className="mb-2">
-            Get started by editing{" "}
-            <code className="bg-black/[.05] dark:bg-white/[.06] px-1 py-0.5 rounded font-semibold">
-              app/page.tsx
-            </code>
-            .
-          </li>
-          <li>Save and see your changes instantly.</li>
-        </ol>
+  const [mission, setMission] = useState("");
+  const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [isRunning, setIsRunning] = useState(false);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
 
-        <div className="flex gap-4 items-center flex-col sm:flex-row">
-          <a
-            className="rounded-full border border-solid border-transparent transition-colors flex items-center justify-center bg-foreground text-background gap-2 hover:bg-[#383838] dark:hover:bg-[#ccc] text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="https://nextjs.org/icons/vercel.svg"
-              alt="Vercel logomark"
-              width={20}
-              height={20}
-            />
-            Deploy now
-          </a>
-          <a
-            className="rounded-full border border-solid border-black/[.08] dark:border-white/[.145] transition-colors flex items-center justify-center hover:bg-[#f2f2f2] dark:hover:bg-[#1a1a1a] hover:border-transparent text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 sm:min-w-44"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Read our docs
-          </a>
+  const phase = derivePhase(events, isRunning);
+
+  const toolsUsed = useMemo(
+    () => events.filter((e) => e.type === "tool_call").length,
+    [events]
+  );
+
+  const qualityScores = useMemo(
+    () =>
+      events
+        .filter((e): e is Extract<AgentEvent, { type: "reflection" }> => e.type === "reflection")
+        .map((e) => e.reflection.quality_score),
+    [events]
+  );
+
+  const avgQuality =
+    qualityScores.length > 0
+      ? qualityScores.reduce((a, b) => a + b, 0) / qualityScores.length
+      : null;
+
+  const finalReport: FinalReportData | null = useMemo(() => {
+    const last = [...events].reverse().find((e) => e.type === "final_report");
+    return last?.type === "final_report" ? last.report : null;
+  }, [events]);
+
+  const currentStep = useMemo(() => {
+    const starts = events.filter((e) => e.type === "step_start");
+    const last = starts[starts.length - 1];
+    if (!last || last.type !== "step_start") return undefined;
+    return { index: last.index, total: last.total };
+  }, [events]);
+
+  useEffect(() => {
+    if (!isRunning || startedAt == null) return;
+    const id = setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isRunning, startedAt]);
+
+  const launchMission = useCallback(async () => {
+    const trimmed = mission.trim();
+    if (!trimmed || isRunning) return;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setEvents([]);
+    setIsRunning(true);
+    setStartedAt(Date.now());
+    setElapsedSeconds(0);
+
+    try {
+      const response = await fetch("/api/agent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mission: trimmed }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        setEvents([
+          {
+            type: "error",
+            message: (err as { error?: string }).error ?? "Failed to start agent",
+          },
+        ]);
+        setIsRunning(false);
+        return;
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        setEvents([{ type: "error", message: "No response stream" }]);
+        setIsRunning(false);
+        return;
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = parseSSEChunk(buffer);
+        buffer = parsed.remainder;
+
+        if (parsed.events.length > 0) {
+          setEvents((prev) => [...prev, ...parsed.events]);
+        }
+      }
+
+      if (buffer.trim()) {
+        const parsed = parseSSEChunk(`${buffer}\n\n`);
+        if (parsed.events.length > 0) {
+          setEvents((prev) => [...prev, ...parsed.events]);
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        setEvents((prev) => [
+          ...prev,
+          {
+            type: "error",
+            message: err instanceof Error ? err.message : "Stream failed",
+          },
+        ]);
+      }
+    } finally {
+      setIsRunning(false);
+      abortRef.current = null;
+    }
+  }, [mission, isRunning]);
+
+  const stopMission = useCallback(() => {
+    abortRef.current?.abort();
+    setIsRunning(false);
+  }, []);
+
+  return (
+    <main className="min-h-screen print:bg-white print:text-black">
+      <div className="print:hidden">
+        <AgentStatusBar
+          phase={phase}
+          elapsedSeconds={elapsedSeconds}
+          toolsUsed={toolsUsed}
+          avgQuality={avgQuality}
+          currentStep={currentStep}
+        />
+      </div>
+
+      <div className="mx-auto max-w-5xl space-y-8 px-4 py-8 print:p-0 print:space-y-0 print:max-w-none">
+        <div className="text-center print:hidden">
+          <h1 className="mb-2 text-2xl font-semibold tracking-tight text-zinc-100">
+            Research AI Agent
+          </h1>
+          <p className="text-sm text-zinc-500">
+            Plan → Execute → Reflect → Report
+          </p>
         </div>
-      </main>
-      <footer className="row-start-3 flex gap-6 flex-wrap items-center justify-center">
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/file.svg"
-            alt="File icon"
-            width={16}
-            height={16}
+
+        <div className="print:hidden">
+          <MissionInput
+            mission={mission}
+            onMissionChange={setMission}
+            onLaunch={launchMission}
+            onStop={stopMission}
+            isRunning={isRunning}
           />
-          Learn
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/window.svg"
-            alt="Window icon"
-            width={16}
-            height={16}
-          />
-          Examples
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="https://nextjs.org/icons/globe.svg"
-            alt="Globe icon"
-            width={16}
-            height={16}
-          />
-          Go to nextjs.org →
-        </a>
-      </footer>
-    </div>
+        </div>
+
+        <div className="print:hidden">
+          <AgentTimeline events={events} />
+        </div>
+
+        {finalReport && <FinalReport report={finalReport} />}
+      </div>
+    </main>
   );
 }
